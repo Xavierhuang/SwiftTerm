@@ -68,25 +68,39 @@ public class PseudoTerminalHelpers {
     public static func fork (andExec: String, args: [String], env: [String], currentDirectory: String? = nil, desiredWindowSize: inout winsize) -> (pid: pid_t, masterFd: Int32)?
     {
         var master: Int32 = 0
-        
-        let pid = forkpty(&master, nil, nil, &desiredWindowSize)
-        if pid < 0 {
-            return nil
-        }
-        if pid == 0 {
-            if let currentDirectory {
-                _ = currentDirectory.withCString { p in
-                    chdir(p)
+
+        // fork() safety: after forkpty() the child may call ONLY async-signal-safe
+        // functions until execve. Building the argv/envp C-string arrays with Swift
+        // (.map, array growth, generic-metadata instantiation) takes global locks
+        // (malloc, os_unfair_lock); if another thread held one at fork time the lock
+        // is poisoned in the single-threaded child, aborting with
+        // "BUG IN CLIENT OF LIBPLATFORM: os_unfair_lock is corrupt". So prepare every
+        // buffer in the PARENT, before forkpty(); the child only chdir/execve/_exit.
+        return andExec.withCString { execPath in
+            withArrayOfCStrings(args) { pargs in
+                withArrayOfCStrings(env) { penv in
+                    func spawn(_ cdir: UnsafePointer<CChar>?) -> (pid: pid_t, masterFd: Int32)? {
+                        let pid = forkpty(&master, nil, nil, &desiredWindowSize)
+                        if pid < 0 {
+                            return nil
+                        }
+                        if pid == 0 {
+                            if let cdir {
+                                _ = chdir(cdir)
+                            }
+                            _ = execve(execPath, pargs, penv)
+                            // execve only returns on failure; bail async-signal-safely.
+                            _exit(127)
+                        }
+                        return (pid, master)
+                    }
+                    if let currentDirectory {
+                        return currentDirectory.withCString { spawn($0) }
+                    }
+                    return spawn(nil)
                 }
             }
-            
-            withArrayOfCStrings(args, { pargs in
-                withArrayOfCStrings(env, { penv in
-                    let _ = execve(andExec, pargs, penv)
-                })
-            })
         }
-        return (pid, master)
     }
     
     /**
